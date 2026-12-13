@@ -7,19 +7,29 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   sync:
-    # Merge upstream's default branch into the fork, scan the result, and hand
-    # the publish job in ci.yml the merged tree.
+    # Merge the latest upstream release tag onto a sync branch and open a
+    # pull request. Nothing lands on the default branch from this workflow:
+    # the PR must clear CodeQL, dependency-review, Socket and CodeRabbit
+    # checks, and an agent merges it after reviewing the diff. Publishing is
+    # dispatched separately after the merge (see ci.yml).
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      security-events: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          # A PAT-authored PR triggers CI, CodeQL and the review apps.
+          # PRs and pushes made with GITHUB_TOKEN trigger nothing, which
+          # would silently bypass every required check. The token must be
+          # a fine-grained PAT for the owner account with Contents,
+          # Pull requests and Workflows write on this repository.
+          token: ${{ secrets.SYNC_TOKEN }}
       - name: Set the commit identity
         run: |
           git config user.name "xprnvd"
@@ -41,6 +51,7 @@ jobs:
           if [ -f pd/upstream-tag ]; then
             current="$(cat pd/upstream-tag)"
           fi
+          echo "previous=$current" >> "$GITHUB_OUTPUT"
           if [ "$tag" = "$current" ]; then
             echo "upstream=up-to-date" >> "$GITHUB_OUTPUT"
             echo "upstream release $tag is already in this repository" >> "$GITHUB_STEP_SUMMARY"
@@ -53,34 +64,49 @@ jobs:
       # released version number with unreleased work behind it. Publishing that
       # would put a tarball on npm whose contents differ from upstream's own
       # release of the same version number.
-      - name: Merge the upstream release
+      - name: Merge the upstream release onto a sync branch
         if: steps.tag.outputs.upstream == 'behind'
         run: |
+          git checkout -B "sync/upstream-${{ steps.tag.outputs.tag }}" HEAD
           git merge --no-edit "${{ steps.tag.outputs.tag }}"
           echo "${{ steps.tag.outputs.tag }}" > pd/upstream-tag
-      - name: Commit and push
+      - name: Commit and push the sync branch
         if: steps.tag.outputs.upstream == 'behind'
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::SYNC_TOKEN secret is not configured. Add a fine-grained PAT (Contents, Pull requests, Workflows write) as the SYNC_TOKEN repository or organization secret. Refusing to open an unchecked pull request with GITHUB_TOKEN."
+            exit 1
+          fi
           git add -A
           if git diff --cached --quiet; then
             echo "already at ${{ steps.tag.outputs.tag }}"
             exit 0
           fi
           git commit -m "Sync from upstream release ${{ steps.tag.outputs.tag }}"
-          git push origin "HEAD:main"
-      # The merge was pushed with GITHUB_TOKEN, which does not trigger other
-      # workflows, so code scanning runs here on the merged tree.
-      - uses: github/codeql-action/init@v4
-        if: steps.tag.outputs.upstream == 'behind'
-        with:
-          language: javascript-typescript
-          queries: security-and-quality
-      - uses: github/codeql-action/analyze@v4
-        if: steps.tag.outputs.upstream == 'behind'
-      - name: Hand the merged tree to the publish job
+          git push origin "HEAD:refs/heads/sync/upstream-${{ steps.tag.outputs.tag }}"
+      - name: Open a pull request
         if: steps.tag.outputs.upstream == 'behind'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
-          gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" \
-            -f event_type=publish-extension
+          branch="sync/upstream-${{ steps.tag.outputs.tag }}"
+          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            echo "pull request #$existing already open for $branch"
+            exit 0
+          fi
+          cat > /tmp/pr-body.md <<PRBODY
+          Automated upstream sync. Do not merge until the diff has been
+          security-reviewed (manifest, lockfile, lifecycle scripts, new
+          network or execution surface) and the required checks pass.
+
+          - Previous upstream tag: ${{ steps.tag.outputs.previous }}
+          - New upstream tag: ${{ steps.tag.outputs.tag }}
+          - After merging, dispatch publish per the workspace release
+            procedure (repository_dispatch event_type=publish-extension).
+          PRBODY
+          gh pr create --base "main" --head "$branch" \
+            --title "Sync upstream release ${{ steps.tag.outputs.tag }}" \
+            --body-file /tmp/pr-body.md
