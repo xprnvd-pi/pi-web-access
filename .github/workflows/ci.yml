@@ -26,7 +26,7 @@ jobs:
       (github.event_name == 'repository_dispatch' ||
        github.event_name == 'workflow_dispatch' ||
        startsWith(github.ref, 'refs/tags/v')) &&
-      github.repository == 'xprnvd/pi-web-access'
+      github.repository == 'xprnvd-pi/pi-web-access'
     runs-on: ubuntu-latest
     # The daily dispatch and a manual dispatch must not publish at the same
     # time. The version check below is a check-then-act, so two overlapping
@@ -114,12 +114,12 @@ jobs:
           scope="${PD_SCOPE:-@xprnvd}"
           npm pkg set name="${scope}/pi-web-access"
           npm pkg set repository.type=git
-          npm pkg set repository.url="git+https://github.com/xprnvd/pi-web-access.git"
+          npm pkg set repository.url="git+https://github.com/xprnvd-pi/pi-web-access.git"
           npm pkg delete repository.directory || true
           # The package page must not send readers to the upstream project's
           # pages. This is the fork pd publishes from.
-          npm pkg set homepage="https://github.com/xprnvd/pi-web-access"
-          npm pkg set bugs.url="https://github.com/xprnvd/pi-web-access/issues"
+          npm pkg set homepage="https://github.com/xprnvd-pi/pi-web-access"
+          npm pkg set bugs.url="https://github.com/xprnvd-pi/pi-web-access/issues"
       - name: Build the publishable package
         if: steps.check.outputs.published == 'true'
         working-directory: .
