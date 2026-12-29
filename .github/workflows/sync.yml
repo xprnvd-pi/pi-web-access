@@ -67,7 +67,7 @@ jobs:
         run: |
           branch="sync/upstream-${{ steps.tag.outputs.tag }}"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "pull request #$existing already open for $branch" >> "$GITHUB_STEP_SUMMARY"
