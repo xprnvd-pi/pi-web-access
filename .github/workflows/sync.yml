@@ -5,6 +5,10 @@ on:
     - cron: "41 5 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
@@ -59,19 +63,34 @@ jobs:
             echo "upstream=behind" >> "$GITHUB_OUTPUT"
             echo "new upstream release: $tag (was $current)" >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Check for an existing pull request
+        id: existing
+        if: steps.tag.outputs.upstream == 'behind'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+        run: |
+          branch="sync/upstream-${{ steps.tag.outputs.tag }}"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "pull request #$existing already open for $branch" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       # The release tag, not upstream's branch. Upstream bumps the version in a
       # release commit and then keeps committing, so the branch carries a
       # released version number with unreleased work behind it. Publishing that
       # would put a tarball on npm whose contents differ from upstream's own
       # release of the same version number.
       - name: Merge the upstream release onto a sync branch
-        if: steps.tag.outputs.upstream == 'behind'
+        if: steps.tag.outputs.upstream == 'behind' && steps.existing.outputs.skip != 'true'
         run: |
-          git checkout -B "sync/upstream-${{ steps.tag.outputs.tag }}" HEAD
+          git checkout -B "${{ steps.existing.outputs.branch }}" HEAD
           git merge --no-edit "${{ steps.tag.outputs.tag }}"
           echo "${{ steps.tag.outputs.tag }}" > pd/upstream-tag
       - name: Commit and push the sync branch
-        if: steps.tag.outputs.upstream == 'behind'
+        if: steps.tag.outputs.upstream == 'behind' && steps.existing.outputs.skip != 'true'
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
@@ -85,18 +104,21 @@ jobs:
             exit 0
           fi
           git commit -m "Sync from upstream release ${{ steps.tag.outputs.tag }}"
-          git push origin "HEAD:refs/heads/sync/upstream-${{ steps.tag.outputs.tag }}"
+          branch="${{ steps.existing.outputs.branch }}"
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
+            # A previous run may have pushed this branch without opening a PR;
+            # refresh it instead of failing with a non-fast-forward rejection.
+            git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            git push --force-with-lease="refs/heads/$branch" origin "HEAD:refs/heads/$branch"
+          else
+            git push origin "HEAD:refs/heads/$branch"
+          fi
       - name: Open a pull request
-        if: steps.tag.outputs.upstream == 'behind'
+        if: steps.tag.outputs.upstream == 'behind' && steps.existing.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
-          branch="sync/upstream-${{ steps.tag.outputs.tag }}"
-          existing="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            echo "pull request #$existing already open for $branch"
-            exit 0
-          fi
+          branch="${{ steps.existing.outputs.branch }}"
           cat > /tmp/pr-body.md <<PRBODY
           Automated upstream sync. Do not merge until the diff has been
           security-reviewed (manifest, lockfile, lifecycle scripts, new
